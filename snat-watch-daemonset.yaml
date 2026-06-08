@@ -1,0 +1,240 @@
+# snat-watch - per-node egress/SNAT attribution DaemonSet
+#
+# Purpose:
+#   Attribute current outbound TCP churn on each AKS node by reading node conntrack
+#   via netlink. Use Azure Load Balancer metrics for the exhaustion verdict;
+#   use this DaemonSet to identify current source pod IPs and destinations.
+#
+# Important:
+#   - This does not see Azure-side held mappings after node conntrack entries
+#     disappear. Azure UsedSnatPorts remains the ground truth for exhaustion.
+#   - The dangerous TCP pattern is many entries to the same public dst IP:port,
+#     not merely many distinct destinations.
+#   - The default namespace is intentionally not used because privileged pods
+#     are commonly blocked there. If policy blocks namespace snat-watch, change
+#     it to an approved troubleshooting namespace.
+#
+# Usage:
+#   kubectl --context <ctx> apply -f snat-watch-daemonset.yaml
+#   kubectl --context <ctx> -n snat-watch rollout status ds/snat-watch
+#   kubectl --context <ctx> -n snat-watch logs -l app=snat-watch \
+#     --prefix --since=10m
+#   kubectl --context <ctx> get pods -A -o wide | grep <source-ip>
+#   kubectl --context <ctx> -n snat-watch delete ds snat-watch
+#   kubectl --context <ctx> delete ns snat-watch
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: snat-watch
+  labels:
+    app: snat-watch
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: snat-watch
+  namespace: snat-watch
+  labels:
+    app: snat-watch
+spec:
+  selector:
+    matchLabels:
+      app: snat-watch
+  template:
+    metadata:
+      labels:
+        app: snat-watch
+    spec:
+      hostNetwork: true
+      tolerations:
+        - operator: Exists
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: watch
+          image: nicolaka/netshoot
+          env:
+            - name: NODE
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: WARN_TOTAL
+              value: "400"
+            - name: WARN_ENDPOINT
+              value: "150"
+            - name: WARN_DST
+              value: "200"
+            - name: WARN_SYN_SENT
+              value: "20"
+            - name: SLEEP_SECONDS
+              value: "10"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            privileged: true
+            capabilities:
+              add:
+                - NET_ADMIN
+          command:
+            - /bin/bash
+            - -c
+          args:
+            - |
+              set -u
+
+              N="${NODE##*-}"
+              RAW="/tmp/snat-watch-raw.$$"
+              FLOWS="/tmp/snat-watch-flows.$$"
+              ERR="/tmp/snat-watch-err.$$"
+
+              cleanup() {
+                rm -f "$RAW" "$FLOWS" "$ERR"
+              }
+              trap cleanup EXIT
+
+              collect() {
+                if ! conntrack -L -p tcp >"$RAW" 2>"$ERR"; then
+                  err_text=$(tr '\n' ' ' <"$ERR")
+                  echo "SNAT_WATCH_ERROR [$N] conntrack failed: $err_text"
+                  return 1
+                fi
+
+                awk '
+                  function octets(ip, a) {
+                    return split(ip, a, ".")
+                  }
+                  function nonpublic(ip, a) {
+                    if (octets(ip, a) != 4) return 1
+                    if (a[1] == 0 || a[1] == 10 || a[1] == 127) return 1
+                    if (a[1] == 100 && a[2] >= 64 && a[2] <= 127) return 1
+                    if (a[1] == 168 && a[2] == 63 &&
+                      a[3] == 129 && a[4] == 16) {
+                      return 1
+                    }
+                    if (a[1] == 169 && a[2] == 254) return 1
+                    if (a[1] == 172 && a[2] >= 16 && a[2] <= 31) return 1
+                    if (a[1] == 192 && a[2] == 168) return 1
+                    if (a[1] == 198 && (a[2] == 18 || a[2] == 19)) return 1
+                    if (a[1] >= 224) return 1
+                    return 0
+                  }
+                  function private_source(ip, a) {
+                    if (octets(ip, a) != 4) return 0
+                    if (a[1] == 10) return 1
+                    if (a[1] == 100 && a[2] >= 64 && a[2] <= 127) return 1
+                    if (a[1] == 172 && a[2] >= 16 && a[2] <= 31) return 1
+                    if (a[1] == 192 && a[2] == 168) return 1
+                    return 0
+                  }
+                  {
+                    state = $4
+                    src = ""; dst = ""; sport = ""; dport = ""
+                    for (i = 1; i <= NF; i++) {
+                      if ($i ~ /^src=/ && src == "") src = substr($i, 5)
+                      if ($i ~ /^dst=/ && dst == "") dst = substr($i, 5)
+                      if ($i ~ /^sport=/ && sport == "") sport = substr($i, 7)
+                      if ($i ~ /^dport=/ && dport == "") dport = substr($i, 7)
+                    }
+                    if (!private_source(src)) next
+                    if (nonpublic(dst)) next
+                    if (dport == "") next
+                    print state, src, dst ":" dport, sport
+                  }
+                ' "$RAW" >"$FLOWS"
+              }
+
+              count_state() {
+                awk -v state="$1" '$1 == state {c++} END {print c + 0}' "$FLOWS"
+              }
+
+              max_count() {
+                awk -v fields="$1" '
+                  {
+                    key = ""
+                    n = split(fields, f, ",")
+                    for (i = 1; i <= n; i++) {
+                      key = key (i == 1 ? "" : " ") $f[i]
+                    }
+                    c[key]++
+                  }
+                  END {
+                    max = 0
+                    who = "-"
+                    for (k in c) {
+                      if (c[k] > max) {
+                        max = c[k]
+                        who = k
+                      }
+                    }
+                    print max "|" who
+                  }
+                ' "$FLOWS"
+              }
+
+              echo "[$N] snat-watch v4 started $(date -u +%FT%TZ)"
+
+              while true; do
+                ts=$(date -u +%H:%M:%S)
+
+                if collect; then
+                  total=$(wc -l <"$FLOWS" | tr -d " ")
+                  established=$(count_state ESTABLISHED)
+                  time_wait=$(count_state TIME_WAIT)
+                  syn_sent=$(count_state SYN_SENT)
+                  unique_endpoints=$(awk '{print $2, $3}' "$FLOWS" |
+                    sort -u | wc -l | tr -d " ")
+
+                  max_src=$(max_count "2")
+                  max_src_count="${max_src%%|*}"
+                  max_src_who="${max_src#*|}"
+
+                  max_endpoint=$(max_count "2,3")
+                  max_endpoint_count="${max_endpoint%%|*}"
+                  max_endpoint_who="${max_endpoint#*|}"
+
+                  # Node-wide concentration to one dst_ip:port, summed across
+                  # all source pods. This is a useful SNAT-pressure signal
+                  # because pods on the same node share the node's outbound
+                  # SNAT allocation. One dst:port can become hot even when
+                  # the traffic is split across many source pods.
+                  max_dst=$(max_count "3")
+                  max_dst_count="${max_dst%%|*}"
+                  max_dst_who="${max_dst#*|}"
+
+                  echo "[$N] $ts entries=$total established=$established" \
+                    "time_wait=$time_wait syn_sent=$syn_sent" \
+                    "unique_endpoints=$unique_endpoints" \
+                    "max_src=$max_src_count($max_src_who)" \
+                    "max_endpoint=$max_endpoint_count($max_endpoint_who)" \
+                    "max_dst=$max_dst_count($max_dst_who)"
+
+                  if [ "$total" -gt "$WARN_TOTAL" ] ||
+                    [ "$max_dst_count" -gt "$WARN_DST" ] ||
+                    [ "$max_endpoint_count" -gt "$WARN_ENDPOINT" ] ||
+                    [ "$syn_sent" -gt "$WARN_SYN_SENT" ]; then
+                    echo "SNAT_BURST [$N] $ts entries=$total"
+                    echo "  top SOURCES (source_ip=count):"
+                    awk '{c[$2]++} END {for (k in c) print c[k], k}' "$FLOWS" |
+                      sort -rn | head -10 | sed 's/^/    /'
+                    echo "  top DESTS (dst_ip:port=count):"
+                    awk '{c[$3]++} END {for (k in c) print c[k], k}' "$FLOWS" |
+                      sort -rn | head -10 | sed 's/^/    /'
+                    echo "  top SOURCE_TO_DEST (source_ip dst_ip:port=count):"
+                    awk \
+                      '{c[$2 " " $3]++} END {for (k in c) print c[k], k}' \
+                      "$FLOWS" |
+                      sort -rn | head -10 | sed 's/^/    /'
+                    echo "  top STATES (state=count):"
+                    awk '{c[$1]++} END {for (k in c) print c[k], k}' "$FLOWS" |
+                      sort -rn | sed 's/^/    /'
+                    echo "SNAT_END [$N] $ts"
+                  fi
+                fi
+
+                sleep "$SLEEP_SECONDS"
+              done
