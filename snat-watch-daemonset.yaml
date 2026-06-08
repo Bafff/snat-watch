@@ -8,6 +8,8 @@
 # Important:
 #   - This does not see Azure-side held mappings after node conntrack entries
 #     disappear. Azure UsedSnatPorts remains the ground truth for exhaustion.
+#   - This parses only the original conntrack tuple. The reply tuple can make
+#     inbound traffic to a pod look like outbound traffic from that pod.
 #   - The dangerous TCP pattern is many entries to the same public dst IP:port,
 #     not merely many distinct destinations.
 #   - The default namespace is intentionally not used because privileged pods
@@ -60,6 +62,8 @@ spec:
                   fieldPath: spec.nodeName
             - name: WARN_TOTAL
               value: "400"
+            - name: WARN_ESTABLISHED
+              value: "300"
             - name: WARN_ENDPOINT
               value: "150"
             - name: WARN_DST
@@ -214,6 +218,7 @@ spec:
                     "max_dst=$max_dst_count($max_dst_who)"
 
                   if [ "$total" -gt "$WARN_TOTAL" ] ||
+                    [ "$established" -gt "$WARN_ESTABLISHED" ] ||
                     [ "$max_dst_count" -gt "$WARN_DST" ] ||
                     [ "$max_endpoint_count" -gt "$WARN_ENDPOINT" ] ||
                     [ "$syn_sent" -gt "$WARN_SYN_SENT" ]; then
@@ -227,6 +232,16 @@ spec:
                     echo "  top SOURCE_TO_DEST (source_ip dst_ip:port=count):"
                     awk \
                       '{c[$2 " " $3]++} END {for (k in c) print c[k], k}' \
+                      "$FLOWS" |
+                      sort -rn | head -10 | sed 's/^/    /'
+                    echo "  top ESTABLISHED_SOURCE_TO_DEST (source_ip dst_ip:port=count):"
+                    awk \
+                      '$1 == "ESTABLISHED" {c[$2 " " $3]++} END {for (k in c) print c[k], k}' \
+                      "$FLOWS" |
+                      sort -rn | head -10 | sed 's/^/    /'
+                    echo "  top TIME_WAIT_SOURCE_TO_DEST (source_ip dst_ip:port=count):"
+                    awk \
+                      '$1 == "TIME_WAIT" {c[$2 " " $3]++} END {for (k in c) print c[k], k}' \
                       "$FLOWS" |
                       sort -rn | head -10 | sed 's/^/    /'
                     echo "  top STATES (state=count):"

@@ -23,7 +23,22 @@ can undercount Azure `UsedSnatPorts`.
 
 ## Quick Azure Check
 
-Set local shell variables first:
+The helper script wraps the Azure metric checks from Microsoft guidance:
+
+```bash
+SUB=<subscription-id> AKS_RG=<aks-resource-group> AKS=<aks-name> \
+  scripts/azure-lb-snat-metrics.sh
+```
+
+It prints:
+
+- AKS outbound profile
+- managed Load Balancer ID
+- `UsedSnatPorts` by backend IP
+- `AllocatedSnatPorts` by backend IP
+- failed or pending `SnatConnectionCount` by backend IP
+
+You can also run the commands manually. Set local shell variables first:
 
 ```bash
 SUB=<subscription-id>
@@ -130,7 +145,7 @@ When a node crosses the local thresholds, logs include `SNAT_BURST` with:
 Map source IP to pod:
 
 ```bash
-kubectl --context <ctx> get pods -A -o wide | grep '<source-ip>'
+KUBE_CONTEXT=<ctx> scripts/map-pod-ip.sh <source-ip>
 ```
 
 Cleanup:
@@ -154,6 +169,8 @@ High confidence culprit:
 - The noisy pod is on the same backend node that Azure reports as hot.
 - It has many public `ESTABLISHED`, `TIME_WAIT`, or `SYN_SENT` entries.
 - Connections concentrate on one public `dst_ip:dst_port`.
+- The `ESTABLISHED_SOURCE_TO_DEST` burst section identifies active public flows.
+- The `TIME_WAIT_SOURCE_TO_DEST` burst section identifies short-lived churn.
 - Moving, scaling, or throttling the pod changes the hot node or lowers Azure
   `UsedSnatPorts`.
 

@@ -31,6 +31,10 @@ Conntrack does not prove Azure-side exhaustion by itself. Azure can hold SNAT
 mappings after local conntrack entries disappear, so conntrack can undercount
 `UsedSnatPorts`.
 
+Conntrack entries include both an original tuple and a reply tuple. For outbound
+attribution, parse the original tuple only. Otherwise inbound traffic to a pod
+can be misread as if the pod opened outbound connections back to the caller.
+
 ### Same destination IP and port is the risky shape
 
 For TCP outbound SNAT through Azure Load Balancer, connections to the same
