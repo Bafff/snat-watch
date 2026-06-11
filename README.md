@@ -155,6 +155,39 @@ kubectl --context <ctx> -n snat-watch delete ds snat-watch
 kubectl --context <ctx> delete ns snat-watch
 ```
 
+## Validating Outbound Configuration Changes
+
+`snat-update-test.yaml` deploys a single pod with two probes for use while
+changing Load Balancer outbound settings (for example raising
+`allocatedOutboundPorts` via `az aks update --load-balancer-outbound-ports`):
+
+- a fresh outbound connection every second, which exercises new SNAT
+  allocations
+- one long-lived keep-alive connection, which detects resets of existing flows
+
+Flow:
+
+```bash
+kubectl --context <ctx> apply -f snat-update-test.yaml
+kubectl --context <ctx> -n snat-update-test wait --for=condition=Ready pod/snat-update-test
+
+# 1. Baseline for a few minutes WITHOUT changing anything. Expect zero
+#    "NEW FAIL" lines and note the natural "LL closed" rate.
+kubectl --context <ctx> -n snat-update-test logs snat-update-test | grep -c '^NEW ok'
+kubectl --context <ctx> -n snat-update-test logs snat-update-test | grep -E 'FAIL|LL'
+
+# 2. Apply the outbound change while the pod keeps running, then compare the
+#    update window against the baseline.
+
+# 3. Cleanup.
+kubectl --context <ctx> delete ns snat-update-test
+```
+
+Increasing the per-node allocation is an in-place update of the outbound rule:
+no Load Balancer recreation, no egress IP change, no node operations. Existing
+flows survive. Decreasing the allocation or removing outbound IPs is the
+disruptive direction; avoid it under load.
+
 ## Reading The Pattern
 
 High confidence SNAT exhaustion:

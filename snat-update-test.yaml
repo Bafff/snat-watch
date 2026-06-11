@@ -1,0 +1,76 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: snat-update-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: snat-update-test
+  namespace: snat-update-test
+  labels:
+    app: snat-update-test
+spec:
+  terminationGracePeriodSeconds: 1
+  restartPolicy: Never
+  containers:
+    - name: test
+      image: nicolaka/netshoot
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          cpu: 200m
+          memory: 128Mi
+      command:
+        - /bin/bash
+        - -c
+      args:
+        - |
+          set -u
+          echo "START $(date -u +%FT%TZ)"
+
+          # Test A: a brand-new outbound connection every second.
+          # Any completed HTTP exchange = SNAT allocation worked (status code irrelevant).
+          (
+            while true; do
+              ts=$(date -u +%H:%M:%S)
+              out=$(curl -sS -o /dev/null -m 5 \
+                    -w '%{http_code} %{remote_ip}' \
+                    http://www.msftconnecttest.com/connecttest.txt 2>&1)
+              rc=$?
+              if [ $rc -eq 0 ]; then
+                echo "NEW ok $ts $out"
+              else
+                echo "NEW FAIL $ts rc=$rc $out"
+              fi
+              sleep 1
+            done
+          ) &
+
+          # Test B: one long-lived TCP connection with HTTP keep-alive requests
+          # every 5s. A close mid-update that exceeds the baseline close rate
+          # means existing flows were reset by the change.
+          while true; do
+            if ! exec 3<>/dev/tcp/ifconfig.me/80; then
+              echo "LL CONNECT_FAIL $(date -u +%H:%M:%S)"
+              sleep 2
+              continue
+            fi
+            echo "LL connected $(date -u +%H:%M:%S)"
+            n=0
+            while true; do
+              if ! printf 'GET /ip HTTP/1.1\r\nHost: ifconfig.me\r\nConnection: keep-alive\r\n\r\n' >&3 2>/dev/null; then
+                break
+              fi
+              if ! timeout 5 head -c 120 <&3 >/dev/null 2>&1; then
+                break
+              fi
+              n=$((n+1))
+              sleep 5
+            done
+            echo "LL closed after ${n} requests $(date -u +%H:%M:%S)"
+            exec 3<&- 3>&- 2>/dev/null
+            sleep 1
+          done
